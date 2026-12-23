@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Prompt about oddly named images in .cbz comics and drop the ones you reject."""
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile, tomllib, zipfile
+from collections import Counter
+
+IMAGES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".jxl", ".bmp")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                      "cbr2cbz", "config.toml")
+always_remove = set()
+always_remove_names = set()
+
+
+def load_always():
+    try:
+        with open(CONFIG, "rb") as f:
+            data = tomllib.load(f)
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
+        return
+    section = data.get("always_remove", {})
+    always_remove.update(section.get("hashes", []))
+    always_remove_names.update(section.get("names", []))
+
+
+def remember(digest, base):
+    changed = digest not in always_remove or base not in always_remove_names
+    always_remove.add(digest)
+    always_remove_names.add(base)
+    if not changed:
+        return
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = f"{CONFIG}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        f.write("# Images to drop without asking (names match basenames, case-insensitive)\n")
+        f.write("[always_remove]\n")
+        f.write("names = [" + ", ".join(json.dumps(n) for n in sorted(always_remove_names)) + "]\n")
+        f.write("hashes = [" + ", ".join(json.dumps(h) for h in sorted(always_remove)) + "]\n")
+    os.replace(tmp, CONFIG)
+
+
+def signature(name):
+    """(text before the first number, does the name end in a page number?)"""
+    stem = os.path.splitext(os.path.basename(name))[0].lower()
+    return re.split(r"\d", stem)[0], bool(re.search(r"\d[a-z]?$", stem))
+
+
+def view(path):
+    if sys.platform == "win32":
+        os.startfile(path)
+    else:
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([opener, path], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+
+def ask(path, label):
+    size = os.path.getsize(path) // 1024
+    while True:
+        reply = input(f"{label!r} ({size} KB)"
+                      " [K]eep, [r]emove, [a]lways remove, [v]iew? ").strip().lower()
+        if reply != "v":
+            return reply
+        try:
+            view(path)
+        except OSError as e:
+            print(f"can't open viewer: {e}")
+
+
+def check(src):
+    """Return (ok, message). A bad file is reported, not fatal."""
+    part = f"{src}.{os.getpid()}.part"
+    try:
+        with tempfile.TemporaryDirectory(prefix="cbz-clean.") as tmp:
+            with zipfile.ZipFile(src) as z:
+                entries = [i for i in z.infolist() if not i.is_dir()]
+                images = [i for i in entries if i.filename.lower().endswith(IMAGES)]
+                if not images:
+                    return True, f"{src}: no images"
+                usual, count = Counter(map(signature, (i.filename for i in images))).most_common(1)[0]
+                if count <= len(images) / 2:
+                    return True, f"{src}: no clear naming pattern, keeping everything"
+                drop = set()
+                for n, info in enumerate(sorted(images, key=lambda i: os.path.basename(i.filename))):
+                    if signature(info.filename) == usual:
+                        continue
+                    path = os.path.join(tmp, f"{n}-{os.path.basename(info.filename)}")
+                    with open(path, "wb") as f:
+                        f.write(z.read(info))
+                    with open(path, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                    base = os.path.basename(info.filename).lower()
+                    if digest in always_remove or base in always_remove_names:
+                        print(f"{src}: removing {info.filename} (always remove)")
+                        drop.add(info.filename)
+                        continue
+                    reply = ask(path, f"{src}: odd one out {info.filename}")
+                    if reply in ("r", "a"):
+                        drop.add(info.filename)
+                    if reply == "a":
+                        remember(digest, base)
+                if not drop:
+                    return True, f"{src}: kept all {len(images)} images"
+                if len(drop) == len(images):
+                    raise ValueError("would remove every image")
+                keep = [i for i in entries if i.filename not in drop]
+                total = sum(i.file_size for i in keep) or 1
+                print(f"{src}: rewriting {len(keep)} files...", flush=True)
+                done = 0
+                with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED, strict_timestamps=False) as out:
+                    for n, info in enumerate(keep, 1):
+                        info.compress_type = zipfile.ZIP_STORED
+                        data = z.read(info.filename)
+                        out.writestr(info, data)
+                        done += len(data)
+                        print(f"\r  {done * 100 // total}% ({n}/{len(keep)})", end="", flush=True)
+                print("\r  rewritten" + " " * 20)
+                print(f"{src}: verifying...", flush=True)
+        with zipfile.ZipFile(part) as z:
+            bad = z.testzip()
+            count = sum(not i.is_dir() for i in z.infolist())
+        if bad:
+            raise ValueError(f"corrupt entry: {bad}")
+        os.replace(part, src)
+        return True, f"{src}: removed {len(drop)}, {count} files remain"
+    except EOFError:
+        return False, f"FAILED {src}: input ended"
+    except Exception as e:
+        return False, f"FAILED {src}: {e}"
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("files", nargs="*", help="default: all .cbz here")
+    args = ap.parse_args()
+    if not sys.stdin.isatty():
+        sys.exit("needs an interactive terminal")
+    load_always()
+    files = args.files or sorted(f for f in os.listdir(".") if f.lower().endswith(".cbz"))
+    if not files:
+        sys.exit("no .cbz files given or found in current directory")
+    weird = [f for f in files if not f.lower().endswith(".cbz")]
+    if weird:
+        sys.exit(f"not a .cbz file: {weird[0]}")
+    failed = 0
+    for f in files:
+        ok, msg = check(f)
+        print(msg, file=sys.stdout if ok else sys.stderr, flush=True)
+        failed += not ok
+    if failed:
+        sys.exit(f"{failed} of {len(files)} failed")
+
+
+if __name__ == "__main__":
+    main()
