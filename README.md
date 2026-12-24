@@ -4,6 +4,7 @@ Two small command-line tools for converting comic archives and cleaning junk ima
 
 - **`cbr2cbz`** — convert `.cbr` (RAR) comics to `.cbz` (ZIP, stored) next to the originals.
 - **`cbz-clean`** — scan existing `.cbz` comics for oddly named or oddly sized images (scene-group ads, watermarks) and remove them after asking.
+- **`comics-gui`** — Tkinter window front end for both tools, with image previews for cleanup prompts.
 
 `cbz-clean` remembers `always remove` choices in a shared config, so an image you mark once is dropped automatically later.
 
@@ -12,14 +13,15 @@ Two small command-line tools for converting comic archives and cleaning junk ima
 - Python 3.11 or newer (uses `tomllib`)
 - `unrar` on `PATH` for `.cbr` conversion
 - `xdg-open` (Linux) / `open` (macOS) for the `v`iew option
+- Tkinter and Pillow for `comics-gui` (`pip install pillow`)
 
 ## Install
 
-Copy the scripts somewhere on your `PATH` and make them executable:
+Copy the scripts somewhere on your `PATH` and make them executable. Keep all three in the same folder so `comics-gui` can load `cbr2cbz` and `cbz-clean` from beside itself:
 
 ```sh
-cp cbr2cbz cbz-clean ~/.local/bin/
-chmod +x ~/.local/bin/cbr2cbz ~/.local/bin/cbz-clean
+cp comics-gui cbr2cbz cbz-clean ~/.local/bin/
+chmod +x ~/.local/bin/cbr2cbz ~/.local/bin/cbz-clean ~/.local/bin/comics-gui
 ```
 
 ## cbr2cbz
@@ -82,6 +84,22 @@ Other behavior:
 - Preserves internal file paths, zip comment, file permissions and symlinks (rewrites the target, not the link).
 - Refuses to remove every image in an archive.
 - Rewrites only the `[always_remove]` section of the config, leaving other settings and comments alone.
+
+## comics-gui
+
+```sh
+comics-gui [folder]
+```
+
+Graphical front end for `cbr2cbz` and `cbz-clean`. Pick a folder (or pass one as an argument) and choose **Convert CBR to CBZ** or **Clean up CBZ**.
+
+Options:
+
+- **Include subfolders** — search the chosen folder recursively.
+- **Overwrite existing .cbz** — same as `cbr2cbz --force`.
+- **Keep .bak when cleaning** — saves a `.bak` copy before rewriting a `.cbz` (on by default; removed if the file wasn't changed).
+
+Cleanup prompts show a preview of the flagged image with **Keep (K)**, **Remove (R)**, **Always remove this image (A)** and **Always remove this name (N)** buttons or keyboard keys. **Stop** cancels; the current file is left unchanged. Output and progress appear in the log pane.
 
 ## Config
 

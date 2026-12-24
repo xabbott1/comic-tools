@@ -24,8 +24,11 @@ def load_always():
         print(f"warning: ignoring unreadable {CONFIG}: {e}", file=sys.stderr)
         return
     section = data.get("always_remove", {})
-    always_remove.update(section.get("hashes", []))
-    always_remove_names.update(n.lower() for n in section.get("names", []))
+    try:
+        always_remove.update(section.get("hashes", []))
+        always_remove_names.update(n.lower() for n in section.get("names", []))
+    except (AttributeError, TypeError):
+        print(f"warning: [always_remove] in {CONFIG} is malformed, ignoring", file=sys.stderr)
 
 
 def toml_list(values):

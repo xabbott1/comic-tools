@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Window front end for cbr2cbz and cbz-clean. Keep all three files in one folder."""
+import contextlib, io, os, queue, shutil, sys, threading, tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    from PIL import Image, ImageOps, ImageTk
+except ImportError:
+    sys.exit("Pillow is required: pip install pillow")
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+
+
+def load(name):
+    """Import one of the extensionless scripts that sits next to this one."""
+    loader = SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+converter = load("cbr2cbz")
+cleaner = load("cbz-clean")
+
+
+def find(folder, ext, subfolders):
+    found = []
+    for root, dirs, names in os.walk(folder):
+        found += [os.path.join(root, n) for n in names if n.lower().endswith(ext)]
+        if not subfolders:
+            break
+    return sorted(found)
+
+
+class LogWriter(io.TextIOBase):
+    """Send whatever the scripts print to the window's log."""
+    def __init__(self, events):
+        self.events, self.buffer = events, ""
+
+    def write(self, text):
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            self.events.put(("log", line.split("\r")[-1].rstrip()))
+        return len(text)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.events = queue.Queue()   # worker -> window
+        self.answers = queue.Queue()  # window -> worker
+        self.stop = threading.Event()
+        self.busy = self.asking = False
+        self.picture = None
+
+        root.title("Comic tools")
+        root.geometry("900x800")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        top = ttk.Frame(root, padding=8)
+        top.pack(fill="x")
+        self.folder = tk.StringVar(value=sys.argv[1] if len(sys.argv) > 1 else "")
+        ttk.Label(top, text="Folder:").pack(side="left")
+        ttk.Entry(top, textvariable=self.folder).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(top, text="Browse...", command=self.browse).pack(side="left")
+
+        options = ttk.Frame(root, padding=(8, 0))
+        options.pack(fill="x")
+        self.subfolders = tk.BooleanVar(value=False)
+        self.force = tk.BooleanVar(value=False)
+        self.backup = tk.BooleanVar(value=True)
+        for text, var in (("Include subfolders", self.subfolders),
+                          ("Overwrite existing .cbz", self.force),
+                          ("Keep .bak when cleaning", self.backup)):
+            ttk.Checkbutton(options, text=text, variable=var).pack(side="left", padx=(0, 12))
+
+        actions = ttk.Frame(root, padding=8)
+        actions.pack(fill="x")
+        self.convert_button = ttk.Button(actions, text="Convert CBR to CBZ",
+                                         command=lambda: self.start(self.convert))
+        self.clean_button = ttk.Button(actions, text="Clean up CBZ",
+                                       command=lambda: self.start(self.clean))
+        self.stop_button = ttk.Button(actions, text="Stop", command=self.cancel, state="disabled")
+        for b in (self.convert_button, self.clean_button, self.stop_button):
+            b.pack(side="left", padx=(0, 8))
+
+        self.log = tk.Text(root, height=8, state="disabled", wrap="word")
+        self.log.pack(side="bottom", fill="x", padx=8, pady=8)
+
+        buttons = ttk.Frame(root, padding=(8, 0))
+        buttons.pack(side="bottom", fill="x")
+        self.answer_buttons = []
+        for text, reply in (("Keep (K)", "k"), ("Remove (R)", "r"),
+                            ("Always remove this image (A)", "a"),
+                            ("Always remove this name (N)", "n")):
+            b = ttk.Button(buttons, text=text, state="disabled",
+                           command=lambda r=reply: self.answer(r))
+            b.pack(side="left", padx=(0, 8))
+            self.answer_buttons.append(b)
+            root.bind(f"<KeyPress-{reply}>", lambda e, r=reply: self.key(e, r))
+            root.bind(f"<KeyPress-{reply.upper()}>", lambda e, r=reply: self.key(e, r))
+
+        self.caption = ttk.Label(root, padding=8, wraplength=870,
+                                 text="Choose a folder, then pick an action.")
+        self.caption.pack(fill="x")
+        self.canvas = tk.Canvas(root, background="#222", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.poll()
+
+    # ---- window side ----
+    def browse(self):
+        chosen = filedialog.askdirectory(initialdir=self.folder.get() or os.path.expanduser("~"))
+        if chosen:
+            self.folder.set(chosen)
+
+    def write(self, line):
+        self.log.configure(state="normal")
+        self.log.insert("end", line + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def set_busy(self, busy):
+        self.busy = busy
+        for b in (self.convert_button, self.clean_button):
+            b.configure(state="disabled" if busy else "normal")
+        self.stop_button.configure(state="normal" if busy else "disabled")
+
+    def start(self, job):
+        folder = self.folder.get()
+        if not os.path.isdir(folder):
+            messagebox.showerror("Comic tools", "Choose a folder first.")
+            return
+        # read the checkboxes here: Tk must only be touched from this thread
+        opts = {"subfolders": self.subfolders.get(), "force": self.force.get(),
+                "backup": self.backup.get()}
+        self.stop.clear()
+        self.set_busy(True)
+        self.caption.configure(text="Working...")
+
+        def work():
+            try:
+                with contextlib.redirect_stdout(LogWriter(self.events)), \
+                     contextlib.redirect_stderr(LogWriter(self.events)):
+                    job(folder, opts)
+            except Exception as e:
+                self.events.put(("log", f"ERROR: {e}"))
+            finally:
+                self.events.put(("done", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll(self):
+        try:
+            while True:
+                kind, value = self.events.get_nowait()
+                if kind == "log":
+                    self.write(value)
+                elif kind == "ask":
+                    self.show(*value)
+                elif kind == "done":
+                    self.set_busy(False)
+                    self.caption.configure(text="Stopped." if self.stop.is_set() else "Finished.")
+        except queue.Empty:
+            pass
+        self.root.after(50, self.poll)
+
+    def show(self, path, label):
+        if self.stop.is_set():  # Stop was pressed while this prompt was queued
+            self.answers.put("q")
+            return
+        try:
+            with Image.open(path) as img:
+                self.picture = ImageOps.exif_transpose(img).convert("RGB")
+        except Exception as e:
+            self.picture = None
+            self.write(f"can't preview this image: {e}")
+        self.caption.configure(text=label)
+        self.asking = True
+        for b in self.answer_buttons:
+            b.configure(state="normal")
+        self.draw()
+
+    def draw(self):
+        self.canvas.delete("all")
+        if not self.asking:
+            return
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if self.picture is None:
+            self.canvas.create_text(w // 2, h // 2, text="No preview available", fill="white")
+            return
+        scaled = self.picture.copy()
+        scaled.thumbnail((max(w, 1), max(h, 1)))
+        self.tk_image = ImageTk.PhotoImage(scaled)  # must keep a reference
+        self.canvas.create_image(w // 2, h // 2, image=self.tk_image)
+
+    def key(self, event, reply):
+        if not isinstance(event.widget, (tk.Entry, ttk.Entry)):
+            self.answer(reply)
+
+    def answer(self, reply):
+        if not self.asking:
+            return
+        self.asking = False
+        for b in self.answer_buttons:
+            b.configure(state="disabled")
+        self.canvas.delete("all")
+        self.caption.configure(text="Working...")
+        self.answers.put(reply)
+
+    def cancel(self):
+        self.stop.set()
+        self.answer("q")
+
+    def close(self):
+        if self.busy:
+            if not messagebox.askokcancel("Comic tools", "Stop the current job and quit?"):
+                return
+            self.cancel()
+            self.wait_and_close()
+        else:
+            self.root.destroy()
+
+    def wait_and_close(self):
+        if self.busy:  # let the worker clean up its temp files first
+            self.root.after(100, self.wait_and_close)
+        else:
+            self.root.destroy()
+
+    # ---- worker side ----
+    def ask(self, path, label):
+        """Stands in for cbz-clean's terminal prompt."""
+        if self.stop.is_set():
+            raise KeyboardInterrupt
+        self.events.put(("ask", (path, label)))
+        reply = self.answers.get()
+        if reply == "q":
+            raise KeyboardInterrupt
+        return reply
+
+    def convert(self, folder, opts):
+        files = find(folder, ".cbr", opts["subfolders"])
+        targets = {}
+        for f in files:
+            targets.setdefault(os.path.splitext(f)[0].lower(), []).append(f)
+        todo = []
+        for group in targets.values():
+            if len(group) == 1:
+                todo += group
+            else:
+                print(f"FAILED same output name, rename one: {', '.join(group)}")
+        print(f"{len(files)} .cbr file(s) found")
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            jobs = [pool.submit(converter.convert, f, opts["force"]) for f in todo]
+            for job in as_completed(jobs):
+                if self.stop.is_set():
+                    for j in jobs:
+                        j.cancel()  # files already in progress still finish
+                    break
+                print(job.result()[1])
+
+    def clean(self, folder, opts):
+        cleaner.ask = self.ask
+        cleaner.always_remove.clear()
+        cleaner.always_remove_names.clear()
+        cleaner.load_always()
+        files = find(folder, ".cbz", opts["subfolders"])
+        print(f"{len(files)} .cbz file(s) found")
+        for f in files:
+            if self.stop.is_set():
+                break
+            backup, made = f + ".bak", False
+            try:
+                before = os.stat(f)
+                if opts["backup"] and not os.path.exists(backup):
+                    made = True
+                    shutil.copy2(f, backup)
+                ok, msg = cleaner.check(f)
+                print(msg)
+            except KeyboardInterrupt:
+                print(f"stopped; {f} was not changed")
+                break
+            except OSError as e:
+                print(f"FAILED {f}: {e}")
+            finally:
+                # nothing was rewritten, so the copy isn't needed
+                if made and os.path.exists(backup):
+                    after = os.stat(f)
+                    if (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size):
+                        os.remove(backup)
+
+
+if __name__ == "__main__":
+    window = tk.Tk()
+    App(window)
+    window.mainloop()

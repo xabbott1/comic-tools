@@ -30,6 +30,14 @@ def extract_and_zip(src, part):
                 z.write(path, name)
 
 
+def is_zip(path):
+    # A RAR holding a stored .zip can pass is_zipfile(), so rule out RAR first
+    with open(path, "rb") as f:
+        if f.read(4) == b"Rar!":
+            return False
+    return zipfile.is_zipfile(path)
+
+
 def convert(src, force):
     """Return (ok, message, dst or None). A bad file is reported, not fatal."""
     dst = os.path.splitext(src)[0] + ".cbz"
@@ -38,7 +46,7 @@ def convert(src, force):
         return True, f"skip (already exists): {dst}", None
     try:
         # Some ".cbr" files are really ZIPs: just copy those
-        if zipfile.is_zipfile(src):
+        if is_zip(src):
             shutil.copyfile(src, part)
         else:
             extract_and_zip(src, part)
@@ -47,6 +55,8 @@ def convert(src, force):
             count = sum(not i.is_dir() for i in z.infolist())
         if bad:
             raise ValueError(f"corrupt entry: {bad}")
+        if not count:
+            raise ValueError("archive contains no files")
         os.replace(part, dst)  # the .cbz only appears once it is complete
         return True, f"{dst}: {count} files", dst
     except subprocess.CalledProcessError as e:
@@ -65,13 +75,17 @@ def offer_clean(produced):
     clean = shutil.which("cbz-clean")
     if not clean:
         sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cbz-clean")
-        if os.access(sibling, os.X_OK):
+        if os.path.isfile(sibling):
             clean = sibling
     if not clean:
         return
-    reply = input(f"check {len(produced)} new .cbz for junk images with cbz-clean? [y/N] ")
-    if reply.strip().lower() in ("y", "yes"):
-        subprocess.run([clean, *produced])
+    try:
+        reply = input(f"check {len(produced)} new .cbz for junk images with cbz-clean? [y/N] ")
+        if reply.strip().lower() in ("y", "yes"):
+            # run through this Python: Windows can't execute an extensionless script
+            subprocess.run([sys.executable, clean, "--", *produced])
+    except (EOFError, KeyboardInterrupt):
+        print()
 
 
 def main():
