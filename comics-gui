@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Window front end for cbr2cbz and cbz-clean. Keep all three files in one folder."""
-import contextlib, io, os, queue, shutil, sys, threading, tkinter as tk
+import contextlib, io, os, queue, secrets, shutil, subprocess, sys, threading, tkinter as tk
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from tkinter import filedialog, messagebox, ttk
+from urllib.parse import unquote, urlparse
 
 try:
     from PIL import Image, ImageOps, ImageTk
-except ImportError:
-    sys.exit("Pillow is required: pip install pillow")
+    import ttkbootstrap as ttk
+    from ttkbootstrap.dialogs import Messagebox, Querybox
+except ImportError as e:
+    sys.exit(f"{e}\nInstall with: pip install ttkbootstrap pillow jeepney")
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
@@ -34,6 +36,69 @@ def find(folder, ext, subfolders):
         if not subfolders:
             break
     return sorted(found)
+
+
+class NoPicker(Exception):
+    pass
+
+
+def portal_folder(start, parent):
+    """The desktop's own folder picker (XDG portal). None means cancelled."""
+    try:
+        from jeepney import DBusAddress, MatchRule, Properties, new_method_call
+        from jeepney.bus_messages import message_bus
+        from jeepney.io.blocking import open_dbus_connection
+        portal = DBusAddress("/org/freedesktop/portal/desktop",
+                             bus_name="org.freedesktop.portal.Desktop",
+                             interface="org.freedesktop.portal.FileChooser")
+        with open_dbus_connection() as bus:
+            def call(message):
+                reply = bus.send_and_get_reply(message, timeout=10)
+                if reply.header.message_type.name == "error":
+                    raise NoPicker(reply.body)
+                return reply.body
+
+            # older portals ignore "directory" and would offer files instead
+            if call(Properties(portal).get("version"))[0][1] < 3:
+                raise NoPicker("portal too old to choose folders")
+            token = "comics" + secrets.token_hex(8)
+            sender = bus.unique_name.lstrip(":").replace(".", "_")
+            rule = MatchRule(type="signal", interface="org.freedesktop.portal.Request",
+                             member="Response",
+                             path=f"/org/freedesktop/portal/desktop/request/{sender}/{token}")
+            call(message_bus.AddMatch(rule))  # subscribe first so the answer isn't missed
+            options = {"handle_token": ("s", token), "directory": ("b", True),
+                       "modal": ("b", True)}
+            if start:
+                options["current_folder"] = ("ay", os.fsencode(os.path.abspath(start)) + b"\0")
+            with bus.filter(rule) as responses:
+                call(new_method_call(portal, "OpenFile", "ssa{sv}",
+                                     (parent, "Choose comics folder", options)))
+                code, results = bus.recv_until_filtered(responses).body
+    except NoPicker:
+        raise
+    except Exception as e:  # no jeepney, no session bus, no portal
+        raise NoPicker(e)
+    if code == 1:
+        return None
+    if code != 0:
+        raise NoPicker("portal request failed")
+    return unquote(urlparse(results["uris"][1][0]).path, errors="surrogateescape")
+
+
+def command_folder(start):
+    """kdialog or zenity, for desktops without a portal."""
+    start = os.path.abspath(start)
+    commands = [["kdialog", "--getexistingdirectory", start],
+                ["zenity", "--file-selection", "--directory", f"--filename={start}/"]]
+    if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", ""):
+        commands.reverse()
+    for command in commands:
+        if shutil.which(command[0]):
+            done = subprocess.run(command, capture_output=True)
+            if done.returncode in (0, 1):  # 1 is cancel
+                return os.fsdecode(done.stdout.rstrip(b"\n")) or None
+    raise NoPicker("no kdialog or zenity")
 
 
 class LogWriter(io.TextIOBase):
@@ -67,7 +132,8 @@ class App:
         self.folder = tk.StringVar(value=sys.argv[1] if len(sys.argv) > 1 else "")
         ttk.Label(top, text="Folder:").pack(side="left")
         ttk.Entry(top, textvariable=self.folder).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(top, text="Browse...", command=self.browse).pack(side="left")
+        self.browse_button = ttk.Button(top, text="Browse...", command=self.browse)
+        self.browse_button.pack(side="left")
 
         options = ttk.Frame(root, padding=(8, 0))
         options.pack(fill="x")
@@ -89,7 +155,9 @@ class App:
         for b in (self.convert_button, self.clean_button, self.stop_button):
             b.pack(side="left", padx=(0, 8))
 
-        self.log = tk.Text(root, height=8, state="disabled", wrap="word")
+        self.log = tk.Text(root, height=8, state="disabled", wrap="word",
+                           background="#2b2b2b", foreground="#ddd",
+                           borderwidth=0, highlightthickness=0, padx=6, pady=4)
         self.log.pack(side="bottom", fill="x", padx=8, pady=8)
 
         buttons = ttk.Frame(root, padding=(8, 0))
@@ -115,7 +183,35 @@ class App:
 
     # ---- window side ----
     def browse(self):
-        chosen = filedialog.askdirectory(initialdir=self.folder.get() or os.path.expanduser("~"))
+        start = self.folder.get()
+        if not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        if not sys.platform.startswith("linux"):
+            self.picked(Querybox.get_directory(parent=self.root, initialdir=start))
+            return
+        self.browse_button.configure(state="disabled")
+        self.root.update_idletasks()
+        try:  # lets an X11 desktop keep the picker on top of this window
+            parent = f"x11:{int(self.root.wm_frame(), 16):x}"
+        except (ValueError, tk.TclError):
+            parent = ""
+
+        def pick():
+            try:
+                try:
+                    chosen = portal_folder(start, parent)
+                except NoPicker as first:
+                    self.events.put(("log", f"desktop portal unavailable: {first}"))
+                    chosen = command_folder(start)
+                self.events.put(("picked", chosen))
+            except Exception as e:
+                self.events.put(("log", f"using built-in folder chooser: {e}"))
+                self.events.put(("fallback", start))
+
+        threading.Thread(target=pick, daemon=True).start()
+
+    def picked(self, chosen):
+        self.browse_button.configure(state="normal")
         if chosen:
             self.folder.set(chosen)
 
@@ -134,7 +230,7 @@ class App:
     def start(self, job):
         folder = self.folder.get()
         if not os.path.isdir(folder):
-            messagebox.showerror("Comic tools", "Choose a folder first.")
+            Messagebox.show_error("Choose a folder first.", "Comic tools", parent=self.root)
             return
         # read the checkboxes here: Tk must only be touched from this thread
         opts = {"subfolders": self.subfolders.get(), "force": self.force.get(),
@@ -163,6 +259,10 @@ class App:
                     self.write(value)
                 elif kind == "ask":
                     self.show(*value)
+                elif kind == "picked":
+                    self.picked(value)
+                elif kind == "fallback":
+                    self.picked(Querybox.get_directory(parent=self.root, initialdir=value))
                 elif kind == "done":
                     self.set_busy(False)
                     self.caption.configure(text="Stopped." if self.stop.is_set() else "Finished.")
@@ -219,7 +319,10 @@ class App:
 
     def close(self):
         if self.busy:
-            if not messagebox.askokcancel("Comic tools", "Stop the current job and quit?"):
+            reply = Messagebox.okcancel("Stop the current job and quit?", "Comic tools",
+                                        parent=self.root, localize=False,
+                                        buttons=["Cancel", "Quit:primary"])
+            if reply != "Quit":
                 return
             self.cancel()
             self.wait_and_close()
@@ -296,6 +399,6 @@ class App:
 
 
 if __name__ == "__main__":
-    window = tk.Tk()
+    window = ttk.Window(themename="darkly")
     App(window)
     window.mainloop()

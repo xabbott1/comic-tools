@@ -4,7 +4,7 @@ Two small command-line tools for converting comic archives and cleaning junk ima
 
 - **`cbr2cbz`** — convert `.cbr` (RAR) comics to `.cbz` (ZIP, stored) next to the originals.
 - **`cbz-clean`** — scan existing `.cbz` comics for oddly named or oddly sized images (scene-group ads, watermarks) and remove them after asking.
-- **`comics-gui`** — Tkinter window front end for both tools, with image previews for cleanup prompts.
+- **`comics-gui`** — ttkbootstrap-themed Tkinter window front end for both tools, with image previews for cleanup prompts.
 
 `cbz-clean` remembers `always remove` choices in a shared config, so an image you mark once is dropped automatically later.
 
@@ -13,7 +13,12 @@ Two small command-line tools for converting comic archives and cleaning junk ima
 - Python 3.11 or newer (uses `tomllib`)
 - `unrar` on `PATH` for `.cbr` conversion
 - `xdg-open` (Linux) / `open` (macOS) for the `v`iew option
-- Tkinter and Pillow for `comics-gui` (`pip install pillow`)
+- Tkinter for `comics-gui`
+- Pillow for `comics-gui` image previews (`pip install pillow` / Void: `python3-Pillow`)
+- ttkbootstrap for `comics-gui` theming and dialogs (`pip install ttkbootstrap`)
+- jeepney for `comics-gui`'s native XDG desktop-portal folder picker on Linux (`pip install jeepney` / Void: `python3-jeepney`); without it, `comics-gui` falls back to `kdialog`, `zenity`, or its built-in chooser
+
+Optional add-ons for `comics-gui` previews: `python3-pillow-avif` and `python3-pillow-jxl`.
 
 ## Install
 
@@ -91,7 +96,7 @@ Other behavior:
 comics-gui [folder]
 ```
 
-Graphical front end for `cbr2cbz` and `cbz-clean`. Pick a folder (or pass one as an argument) and choose **Convert CBR to CBZ** or **Clean up CBZ**.
+Graphical front end for `cbr2cbz` and `cbz-clean` using a ttkbootstrap theme (`darkly`). Pick a folder (or pass one as an argument) and choose **Convert CBR to CBZ** or **Clean up CBZ**. The folder picker uses the desktop's XDG portal via `jeepney` when available, then `kdialog`/`zenity`, then a built-in fallback chooser.
 
 Options:
 
