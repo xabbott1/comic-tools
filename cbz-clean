@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Prompt about oddly named images in .cbz comics and drop the ones you reject."""
-import argparse, hashlib, json, os, re, subprocess, sys, tempfile, tomllib, zipfile
+"""Prompt about oddly named or oddly sized images in .cbz comics and drop the ones you reject."""
+import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, tomllib, zipfile
 from collections import Counter
+from statistics import median
 
 IMAGES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".jxl", ".bmp")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                       "cbr2cbz", "config.toml")
+# how far a page may stray from the typical page before it is flagged
+SHAPE_TOLERANCE = 0.15   # width/height ratio
+HEIGHT_TOLERANCE = 0.25  # pixel height
 always_remove = set()
 always_remove_names = set()
 
@@ -14,33 +18,127 @@ def load_always():
     try:
         with open(CONFIG, "rb") as f:
             data = tomllib.load(f)
-    except (FileNotFoundError, tomllib.TOMLDecodeError):
+    except FileNotFoundError:
+        return
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        print(f"warning: ignoring unreadable {CONFIG}: {e}", file=sys.stderr)
         return
     section = data.get("always_remove", {})
     always_remove.update(section.get("hashes", []))
-    always_remove_names.update(section.get("names", []))
+    always_remove_names.update(n.lower() for n in section.get("names", []))
 
 
-def remember(digest, base):
-    changed = digest not in always_remove or base not in always_remove_names
-    always_remove.add(digest)
-    always_remove_names.add(base)
-    if not changed:
-        return
+def toml_list(values):
+    # ensure_ascii=False: TOML rejects the surrogate pairs JSON uses for emoji
+    return "[" + ", ".join(json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+                           for v in sorted(values)) + "]"
+
+
+def save_always():
+    """Replace only the [always_remove] section; leave the rest of the config alone."""
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    section = (f"[always_remove]\nnames = {toml_list(always_remove_names)}\n"
+               f"hashes = {toml_list(always_remove)}\n")
+    pattern = r"(?ms)^\[always_remove\][^\n]*\n?.*?(?=^\[|\Z)"
+    new, found = re.subn(pattern, lambda m: section, old, count=1)
+    if not found:
+        new = old.rstrip("\n") + "\n\n" + section if old.strip() else section
+    tomllib.loads(old)  # never overwrite a file we can't parse
+    tomllib.loads(new)
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     tmp = f"{CONFIG}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        f.write("# Images to drop without asking (names match basenames, case-insensitive)\n")
-        f.write("[always_remove]\n")
-        f.write("names = [" + ", ".join(json.dumps(n) for n in sorted(always_remove_names)) + "]\n")
-        f.write("hashes = [" + ", ".join(json.dumps(h) for h in sorted(always_remove)) + "]\n")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
     os.replace(tmp, CONFIG)
+
+
+def remember(value, values):
+    values.add(value)
+    try:
+        save_always()
+    except (OSError, ValueError) as e:
+        print(f"warning: couldn't save rule to {CONFIG}: {e}", file=sys.stderr)
 
 
 def signature(name):
     """(text before the first number, does the name end in a page number?)"""
     stem = os.path.splitext(os.path.basename(name))[0].lower()
     return re.split(r"\d", stem)[0], bool(re.search(r"\d[a-z]?$", stem))
+
+
+def dimensions(data):
+    """(width, height) from the image header, or None (e.g. JXL, damaged files)."""
+    try:
+        if data.startswith(b"\x89PNG"):
+            size = struct.unpack(">II", data[16:24])
+        elif data.startswith(b"GIF8"):
+            size = struct.unpack("<HH", data[6:10])
+        elif data.startswith(b"BM"):
+            if struct.unpack("<I", data[14:18])[0] == 12:
+                size = struct.unpack("<HH", data[18:22])
+            else:
+                w, h = struct.unpack("<ii", data[18:26])
+                size = w, abs(h)
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            kind = data[12:16]
+            if kind == b"VP8 ":
+                size = tuple(v & 0x3FFF for v in struct.unpack("<HH", data[26:30]))
+            elif kind == b"VP8L":
+                bits = struct.unpack("<I", data[21:25])[0]
+                size = (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+            elif kind == b"VP8X":
+                size = tuple(int.from_bytes(data[i:i + 3], "little") + 1 for i in (24, 27))
+            else:
+                return None
+        elif data[4:12] in (b"ftypavif", b"ftypavis"):
+            # several boxes may exist (thumbnails, grid tiles): take the largest
+            sizes = [struct.unpack(">II", data[m.end() + 4:m.end() + 12])
+                     for m in re.finditer(b"ispe", data)]
+            size = max(sizes, key=lambda s: s[0] * s[1])
+        elif data.startswith(b"\xff\xd8"):
+            i = 2
+            while True:
+                while data[i] != 0xFF:
+                    i += 1
+                while data[i] == 0xFF:
+                    i += 1
+                marker = data[i]
+                i += 1
+                if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                    continue
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", data[i + 3:i + 7])
+                    size = w, h
+                    break
+                if marker in (0xD9, 0xDA):
+                    return None
+                i += struct.unpack(">H", data[i:i + 2])[0]
+        else:
+            return None
+        return size if size[0] > 0 and size[1] > 0 else None
+    except (struct.error, IndexError, ValueError):
+        return None
+
+
+def odd_sizes(sizes):
+    """Entries whose dimensions don't fit the book. Double-page spreads are fine."""
+    known = {k: v for k, v in sizes.items() if v}
+    if len(known) < 3:
+        return set()
+    shape = median(w / h for w, h in known.values())
+    height = median(h for _, h in known.values())
+
+    def fits(w, h):
+        return (abs(h / height - 1) <= HEIGHT_TOLERANCE
+                and any(abs(w / h / (shape * pages) - 1) <= SHAPE_TOLERANCE for pages in (1, 2)))
+
+    odd = {k for k, (w, h) in known.items() if not fits(w, h)}
+    # if much of the book is "odd", sizes are just inconsistent: don't nag
+    return odd if len(odd) <= len(known) / 4 else set()
 
 
 def view(path):
@@ -55,74 +153,114 @@ def view(path):
 def ask(path, label):
     size = os.path.getsize(path) // 1024
     while True:
-        reply = input(f"{label!r} ({size} KB)"
-                      " [K]eep, [r]emove, [a]lways remove, [v]iew? ").strip().lower()
-        if reply != "v":
-            return reply
         try:
-            view(path)
-        except OSError as e:
-            print(f"can't open viewer: {e}")
+            reply = input(f"{label!r} ({size} KB) [K]eep, [r]emove, [a]lways remove this image,"
+                          " always remove this [n]ame, [v]iew, [q]uit? ").strip().lower()
+        except EOFError:
+            raise KeyboardInterrupt
+        if reply in ("", "k"):
+            return "k"
+        if reply in ("r", "a", "n"):
+            return reply
+        if reply == "q":
+            raise KeyboardInterrupt
+        if reply == "v":
+            try:
+                view(path)
+            except OSError as e:
+                print(f"can't open viewer: {e}")
 
 
-def check(src):
+def find_drops(src, z, images, tmp, dry_run):
+    """Return the set of ZipInfo entries to remove."""
+    usual, count = Counter(signature(i.filename) for i in images).most_common(1)[0]
+    patterned = count > len(images) / 2
+    if not patterned:
+        print(f"{src}: no clear naming pattern, checking sizes and saved images only")
+    drop = set()
+    ordered = sorted(images, key=lambda i: os.path.basename(i.filename))
+    sizes = {i: dimensions(z.read(i)) for i in ordered}
+    wrong_size = odd_sizes(sizes)
+    for n, info in enumerate(ordered):
+        base = os.path.basename(info.filename).lower()
+        reasons = []
+        if patterned and signature(info.filename) != usual:
+            reasons.append("name")
+        if info in wrong_size:
+            reasons.append("size")
+        odd = bool(reasons)
+        if not odd and not always_remove:
+            continue
+        data = z.read(info)
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in always_remove or (odd and base in always_remove_names):
+            print(f"{src}: removing {info.filename!r} (always remove)")
+            drop.add(info)
+            continue
+        if not odd:
+            continue
+        dims = "{}x{}".format(*sizes[info]) if sizes[info] else "unknown size"
+        why = f"odd {' and '.join(reasons)}, {dims}"
+        if dry_run:
+            print(f"{src}: {info.filename!r} ({why})")
+            continue
+        path = os.path.join(tmp, f"{n}{os.path.splitext(base)[1]}")
+        with open(path, "wb") as f:
+            f.write(data)
+        reply = ask(path, f"{src}: {info.filename} [{why}]")
+        if reply != "k":
+            drop.add(info)
+        if reply == "a":
+            remember(digest, always_remove)
+        elif reply == "n":
+            remember(base, always_remove_names)
+    return drop
+
+
+def rewrite(z, keep, part):
+    total = sum(i.file_size for i in keep) or 1
+    done = 0
+    with zipfile.ZipFile(part, "w", strict_timestamps=False) as out:
+        out.comment = z.comment  # some comic apps keep metadata here
+        for n, info in enumerate(keep, 1):
+            data = z.read(info)  # read BEFORE changing compress_type
+            info.compress_type = zipfile.ZIP_STORED
+            out.writestr(info, data)
+            done += len(data)
+            print(f"\r  {done * 100 // total}% ({n}/{len(keep)})", end="", flush=True)
+    print("\r  rewritten" + " " * 20)
+
+
+def check(src, dry_run=False):
     """Return (ok, message). A bad file is reported, not fatal."""
-    part = f"{src}.{os.getpid()}.part"
+    real = os.path.realpath(src)  # rewrite a symlink's target, not the link
+    part = f"{real}.{os.getpid()}.part"
     try:
         with tempfile.TemporaryDirectory(prefix="cbz-clean.") as tmp:
-            with zipfile.ZipFile(src) as z:
+            with zipfile.ZipFile(real) as z:
                 entries = [i for i in z.infolist() if not i.is_dir()]
                 images = [i for i in entries if i.filename.lower().endswith(IMAGES)]
                 if not images:
                     return True, f"{src}: no images"
-                usual, count = Counter(map(signature, (i.filename for i in images))).most_common(1)[0]
-                if count <= len(images) / 2:
-                    return True, f"{src}: no clear naming pattern, keeping everything"
-                drop = set()
-                for n, info in enumerate(sorted(images, key=lambda i: os.path.basename(i.filename))):
-                    if signature(info.filename) == usual:
-                        continue
-                    path = os.path.join(tmp, f"{n}-{os.path.basename(info.filename)}")
-                    with open(path, "wb") as f:
-                        f.write(z.read(info))
-                    with open(path, "rb") as f:
-                        digest = hashlib.sha256(f.read()).hexdigest()
-                    base = os.path.basename(info.filename).lower()
-                    if digest in always_remove or base in always_remove_names:
-                        print(f"{src}: removing {info.filename} (always remove)")
-                        drop.add(info.filename)
-                        continue
-                    reply = ask(path, f"{src}: odd one out {info.filename}")
-                    if reply in ("r", "a"):
-                        drop.add(info.filename)
-                    if reply == "a":
-                        remember(digest, base)
+                drop = find_drops(src, z, images, tmp, dry_run)
+                if dry_run:
+                    return True, f"{src}: dry run, unchanged"
                 if not drop:
                     return True, f"{src}: kept all {len(images)} images"
                 if len(drop) == len(images):
                     raise ValueError("would remove every image")
-                keep = [i for i in entries if i.filename not in drop]
-                total = sum(i.file_size for i in keep) or 1
+                keep = [i for i in entries if i not in drop]
                 print(f"{src}: rewriting {len(keep)} files...", flush=True)
-                done = 0
-                with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED, strict_timestamps=False) as out:
-                    for n, info in enumerate(keep, 1):
-                        info.compress_type = zipfile.ZIP_STORED
-                        data = z.read(info.filename)
-                        out.writestr(info, data)
-                        done += len(data)
-                        print(f"\r  {done * 100 // total}% ({n}/{len(keep)})", end="", flush=True)
-                print("\r  rewritten" + " " * 20)
-                print(f"{src}: verifying...", flush=True)
+                rewrite(z, keep, part)
+        print(f"{src}: verifying...", flush=True)
         with zipfile.ZipFile(part) as z:
             bad = z.testzip()
             count = sum(not i.is_dir() for i in z.infolist())
         if bad:
             raise ValueError(f"corrupt entry: {bad}")
-        os.replace(part, src)
+        shutil.copymode(real, part)
+        os.replace(part, real)
         return True, f"{src}: removed {len(drop)}, {count} files remain"
-    except EOFError:
-        return False, f"FAILED {src}: input ended"
     except Exception as e:
         return False, f"FAILED {src}: {e}"
     finally:
@@ -133,8 +271,10 @@ def check(src):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("files", nargs="*", help="default: all .cbz here")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="list what would be flagged or removed; change nothing")
     args = ap.parse_args()
-    if not sys.stdin.isatty():
+    if not args.dry_run and not sys.stdin.isatty():
         sys.exit("needs an interactive terminal")
     load_always()
     files = args.files or sorted(f for f in os.listdir(".") if f.lower().endswith(".cbz"))
@@ -145,7 +285,7 @@ def main():
         sys.exit(f"not a .cbz file: {weird[0]}")
     failed = 0
     for f in files:
-        ok, msg = check(f)
+        ok, msg = check(f, args.dry_run)
         print(msg, file=sys.stdout if ok else sys.stderr, flush=True)
         failed += not ok
     if failed:
@@ -153,4 +293,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nstopped; the current file was not changed")

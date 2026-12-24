@@ -56,19 +56,40 @@ Other behavior:
 ## cbz-clean
 
 ```sh
-cbz-clean [files...]
+cbz-clean [options] [files...]
 ```
 
-Same odd-image check as `cbr2cbz --ask`, but runs against existing `.cbz` files. With no arguments it checks every `*.cbz` in the current directory. Must be run from an interactive terminal.
+Same odd-image check as `cbr2cbz --ask`, but runs against existing `.cbz` files. With no arguments it checks every `*.cbz` in the current directory. Must be run from an interactive terminal unless using `--dry-run`.
 
-There are no flags beyond `-h`/`--help`; pass specific `.cbz` files or let it use the current directory.
+It flags images for two reasons and shows why in the prompt (e.g. `[odd name]`, `[odd size, 800x600]`, or `[odd name and size, ...]`):
 
-It finds the filename pattern most images share and asks about the ones that don't (for example `zWater.jpg` among `Comic 001-0000.jpg` pages). Identical prompts, choices, and viewer option as above.
+- **Odd name** — the filename doesn't match the pattern most images share (for example `zWater.jpg` among `Comic 001-0000.jpg` pages).
+- **Odd size** — height is more than 25% off the book's typical page, or width/height shape is more than 15% off. Double-page spreads at normal height are allowed; if more than a quarter of the pages look odd-sized, size checking is skipped for that book. Reads JPEG, PNG, GIF, BMP, WebP and AVIF without extra packages; JXL is checked by name only.
 
-- Only rewrites an archive if you choose `r` or `a` for something; shows progress while rewriting and verifying.
-- Preserves the archive's internal file paths.
+Prompt:
+
+```
+'a.cbz: zWater.jpg [odd name, 800x1200]' (732 KB) [K]eep, [r]emove, [a]lways remove this image, always remove this [n]ame, [v]iew, [q]uit?
+```
+
+- `k` or Enter keeps the image.
+- `r` leaves it out of the archive.
+- `a` leaves it out and remembers its hash (only that image, even if it later has a normal page name).
+- `n` leaves it out and remembers the basename for odd images.
+- `v` opens the image in your default viewer.
+- `q` or Ctrl-C stops without changing the current book.
+
+Options:
+
+- `-h`, `--help` — show usage and exit.
+- `-n`, `--dry-run` — list what would be flagged or removed; changes nothing and works non-interactively.
+
+Other behavior:
+
+- Only rewrites an archive if you choose `r`, `a` or `n` for something; shows progress while rewriting and verifying.
+- Preserves internal file paths, zip comment, file permissions and symlinks (rewrites the target, not the link).
 - Refuses to remove every image in an archive.
-- Matches `always remove` entries by image basename or SHA-256.
+- Rewrites only the `[always_remove]` section of the config, leaving other settings and comments alone.
 
 ## Config
 
@@ -85,4 +106,4 @@ names = ["zwater.jpg"]
 hashes = []
 ```
 
-Whenever you answer `a` in either tool, the image's basename and hash are added and saved atomically. You can edit the file by hand to add names (e.g. `"zzzdqzzz.jpg"`) or remove entries.
+In `cbz-clean`, answering `a` saves the image's hash and `n` saves its basename. In `cbr2cbz --ask`, answering `a` saves both. You can edit the file by hand to add names (e.g. `"zzzdqzzz.jpg"`) or remove entries.
