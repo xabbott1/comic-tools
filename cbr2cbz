@@ -1,106 +1,14 @@
 #!/usr/bin/env python3
 """Convert .cbr (RAR) comics to .cbz (ZIP, stored) next to the originals."""
-"""Version 0.8"""
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, tomllib, zipfile
-from collections import Counter
+import argparse, os, shutil, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 
-IMAGES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".jxl", ".bmp")
-CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
-                      "cbr2cbz", "config.toml")
-always_remove = set()
-always_remove_names = set()
-
-
-def load_always():
-    try:
-        with open(CONFIG, "rb") as f:
-            data = tomllib.load(f)
-    except (FileNotFoundError, tomllib.TOMLDecodeError):
-        return
-    section = data.get("always_remove", {})
-    always_remove.update(section.get("hashes", []))
-    always_remove_names.update(section.get("names", []))
-
-
-def remember(digest, base):
-    changed = digest not in always_remove or base not in always_remove_names
-    always_remove.add(digest)
-    always_remove_names.add(base)
-    if not changed:
-        return
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    tmp = f"{CONFIG}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        f.write("# Images to drop without asking (names match basenames, case-insensitive)\n")
-        f.write("[always_remove]\n")
-        f.write("names = [" + ", ".join(json.dumps(n) for n in sorted(always_remove_names)) + "]\n")
-        f.write("hashes = [" + ", ".join(json.dumps(h) for h in sorted(always_remove)) + "]\n")
-    os.replace(tmp, CONFIG)
-
-
-def signature(path):
-    """(text before the first number, does the name end in a page number?)"""
-    stem = os.path.splitext(os.path.basename(path))[0].lower()
-    return re.split(r"\d", stem)[0], bool(re.search(r"\d[a-z]?$", stem))
-
-
-def view(path):
-    if sys.platform == "win32":
-        os.startfile(path)
-    else:
-        opener = "open" if sys.platform == "darwin" else "xdg-open"
-        subprocess.Popen([opener, path], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-
-
-def review(src, pages):
-    """Ask about images named unlike the rest; return the pages to keep."""
-    images = [p for p in pages if p.lower().endswith(IMAGES)]
-    if not images:
-        return pages
-    usual, count = Counter(map(signature, images)).most_common(1)[0]
-    if count <= len(images) / 2:
-        print(f"{src}: no clear naming pattern, keeping everything")
-        return pages
-    drop = set()
-    for path in sorted(images, key=os.path.basename):
-        if signature(path) == usual:
-            continue
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-        base = os.path.basename(path).lower()
-        if digest in always_remove or base in always_remove_names:
-            print(f"{src}: removing {os.path.basename(path)} (always remove)")
-            drop.add(path)
-            continue
-        size = os.path.getsize(path) // 1024
-        while True:
-            reply = input(f"{src}: odd one out {os.path.basename(path)!r} ({size} KB)"
-                          " [K]eep, [r]emove, [a]lways remove, [v]iew? ").strip().lower()
-            if reply != "v":
-                break
-            try:
-                view(path)
-            except OSError as e:
-                print(f"can't open viewer: {e}")
-        if reply in ("r", "a"):
-            drop.add(path)
-        if reply == "a":
-            remember(digest, base)
-    return [p for p in pages if p not in drop]
-
-
-def extract_and_zip(src, part, ask):
+def extract_and_zip(src, part):
     with tempfile.TemporaryDirectory(prefix="cbr2cbz.") as tmp:
         # -p-: never stop to ask for a password; --: names may start with "-"
-        if zipfile.is_zipfile(src):
-            with zipfile.ZipFile(src) as z:
-                z.extractall(tmp)
-        else:
-            subprocess.run(["unrar", "x", "-idq", "-o+", "-p-", "--", src, tmp + os.sep],
-                           check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        subprocess.run(["unrar", "x", "-idq", "-o+", "-p-", "--", src, tmp + os.sep],
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True)
         pages = []
         for root, dirs, names in os.walk(tmp):
             dirs[:] = [d for d in dirs if d != "__MACOSX"]
@@ -113,8 +21,6 @@ def extract_and_zip(src, part, ask):
                     pages.append(path)
         if not pages:
             raise ValueError("archive contains no files")
-        if ask:
-            pages = review(src, pages)
         names = [os.path.basename(p) for p in pages]
         # Flatten, unless that would make two pages collide
         if len({n.lower() for n in names}) != len(names):
@@ -124,33 +30,48 @@ def extract_and_zip(src, part, ask):
                 z.write(path, name)
 
 
-def convert(src, force, ask):
-    """Return (ok, message). A bad file is reported, not fatal."""
+def convert(src, force):
+    """Return (ok, message, dst or None). A bad file is reported, not fatal."""
     dst = os.path.splitext(src)[0] + ".cbz"
     part = f"{dst}.{os.getpid()}.part"
     if os.path.exists(dst) and not force:
-        return True, f"skip (already exists): {dst}"
+        return True, f"skip (already exists): {dst}", None
     try:
         # Some ".cbr" files are really ZIPs: just copy those
-        if zipfile.is_zipfile(src) and not ask:
+        if zipfile.is_zipfile(src):
             shutil.copyfile(src, part)
         else:
-            extract_and_zip(src, part, ask)
+            extract_and_zip(src, part)
         with zipfile.ZipFile(part) as z:
             bad = z.testzip()
             count = sum(not i.is_dir() for i in z.infolist())
         if bad:
             raise ValueError(f"corrupt entry: {bad}")
         os.replace(part, dst)  # the .cbz only appears once it is complete
-        return True, f"{dst}: {count} files"
+        return True, f"{dst}: {count} files", dst
     except subprocess.CalledProcessError as e:
         detail = e.stderr.decode(errors="replace").strip()
-        return False, f"FAILED {src}: unrar exit {e.returncode} {detail}"
+        return False, f"FAILED {src}: unrar exit {e.returncode} {detail}", None
     except Exception as e:
-        return False, f"FAILED {src}: {e}"
+        return False, f"FAILED {src}: {e}", None
     finally:
         if os.path.exists(part):
             os.remove(part)
+
+
+def offer_clean(produced):
+    if not produced or not sys.stdin.isatty():
+        return
+    clean = shutil.which("cbz-clean")
+    if not clean:
+        sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cbz-clean")
+        if os.access(sibling, os.X_OK):
+            clean = sibling
+    if not clean:
+        return
+    reply = input(f"check {len(produced)} new .cbz for junk images with cbz-clean? [y/N] ")
+    if reply.strip().lower() in ("y", "yes"):
+        subprocess.run([clean, *produced])
 
 
 def main():
@@ -159,14 +80,7 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
                     help="files converted at once (use 1 for slow disks or NAS)")
     ap.add_argument("-f", "--force", action="store_true", help="overwrite existing .cbz")
-    ap.add_argument("-a", "--ask", action="store_true",
-                    help="ask about oddly named images (converts one at a time)")
     args = ap.parse_args()
-    load_always()
-    if args.ask:
-        if not sys.stdin.isatty():
-            sys.exit("--ask needs an interactive terminal")
-        args.jobs = 1
 
     files = args.files or sorted(f for f in os.listdir(".") if f.lower().endswith(".cbr"))
     if not files:
@@ -189,14 +103,14 @@ def main():
             print(f"FAILED same output name, rename one: {', '.join(group.values())}",
                   file=sys.stderr)
     total = failed + len(todo)
-    def run(f):
-        return convert(f, args.force, args.ask)
-
+    produced = []
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        # --ask stays on the main thread so prompts and Ctrl-C behave
-        for ok, msg in map(run, todo) if args.ask else pool.map(run, todo):
+        for ok, msg, dst in pool.map(lambda f: convert(f, args.force), todo):
             print(msg, file=sys.stdout if ok else sys.stderr, flush=True)
             failed += not ok
+            if dst:
+                produced.append(dst)
+    offer_clean(produced)
     if failed:
         sys.exit(f"{failed} of {total} failed")
 

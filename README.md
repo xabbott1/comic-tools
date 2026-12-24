@@ -3,9 +3,9 @@
 Two small command-line tools for converting comic archives and cleaning junk images out of them.
 
 - **`cbr2cbz`** — convert `.cbr` (RAR) comics to `.cbz` (ZIP, stored) next to the originals.
-- **`cbz-clean`** — scan existing `.cbz` comics for oddly named images (scene-group ads, watermarks) and remove them after asking.
+- **`cbz-clean`** — scan existing `.cbz` comics for oddly named or oddly sized images (scene-group ads, watermarks) and remove them after asking.
 
-Both share the same `always remove` config, so an image you mark once is dropped automatically later.
+`cbz-clean` remembers `always remove` choices in a shared config, so an image you mark once is dropped automatically later.
 
 ## Requirements
 
@@ -35,16 +35,8 @@ Options:
 - `-h`, `--help` — show usage and exit.
 - `-j N`, `--jobs N` — convert up to N files at once (default: 4 or CPU count). Use `-j 1` on spinning disks or NAS.
 - `-f`, `--force` — overwrite an existing `.cbz` instead of skipping it.
-- `-a`, `--ask` — one comic at a time; prompt about images whose names don't match the page-naming pattern.
 
-```
-a.cbr: odd one out 'zWater.jpg' (732 KB) [K]eep, [r]emove, [a]lways remove, [v]iew?
-```
-
-- `k` or Enter keeps the image.
-- `r` leaves it out of the new `.cbz`.
-- `a` leaves it out and remembers it in `config.toml` for future runs and files.
-- `v` opens the image in your default viewer.
+After converting, if run from an interactive terminal, it offers to check the new `.cbz` files with `cbz-clean` (when `cbz-clean` is on `PATH` or next to `cbr2cbz`).
 
 Other behavior:
 
@@ -59,7 +51,7 @@ Other behavior:
 cbz-clean [options] [files...]
 ```
 
-Same odd-image check as `cbr2cbz --ask`, but runs against existing `.cbz` files. With no arguments it checks every `*.cbz` in the current directory. Must be run from an interactive terminal unless using `--dry-run`.
+Scans existing `.cbz` files. With no arguments it checks every `*.cbz` in the current directory. Must be run from an interactive terminal unless using `--dry-run`.
 
 It flags images for two reasons and shows why in the prompt (e.g. `[odd name]`, `[odd size, 800x600]`, or `[odd name and size, ...]`):
 
@@ -106,4 +98,4 @@ names = ["zwater.jpg"]
 hashes = []
 ```
 
-In `cbz-clean`, answering `a` saves the image's hash and `n` saves its basename. In `cbr2cbz --ask`, answering `a` saves both. You can edit the file by hand to add names (e.g. `"zzzdqzzz.jpg"`) or remove entries.
+In `cbz-clean`, answering `a` saves the image's hash and `n` saves its basename. You can edit the file by hand to add names (e.g. `"zzzdqzzz.jpg"`) or remove entries.
